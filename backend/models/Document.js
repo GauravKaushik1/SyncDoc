@@ -90,7 +90,8 @@ const DocumentSchema = new Schema(
 );
 
 // Recursive pre-save hook to validate & trace block relationships
-DocumentSchema.pre('save', function (next) {
+// Replace your existing DocumentSchema.pre('save', ...) block with this:
+DocumentSchema.pre('save', function () {
   const seenNodeIds = new Set();
   const MAX_DEPTH = 6;
 
@@ -102,18 +103,15 @@ DocumentSchema.pre('save', function (next) {
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i];
 
-      // 1. Check duplicate or circular node IDs
       if (seenNodeIds.has(node.nodeId)) {
         throw new Error(`AST validation failed: Duplicate or circular nodeId detected (${node.nodeId}).`);
       }
       seenNodeIds.add(node.nodeId);
 
-      // 2. Trace and sync parent-child relationships & materialized path
       node.parentId = expectedParentId;
       node.depth = currentDepth;
       node.path = `${parentPath}.${i}[${node.nodeId}]`;
 
-      // 3. Enforce structural rules on children
       if (node.children && node.children.length > 0) {
         if (!CONTAINER_TYPES.includes(node.type)) {
           throw new Error(
@@ -125,12 +123,8 @@ DocumentSchema.pre('save', function (next) {
     }
   }
 
-  try {
-    validateAndTraceTree(this.astRoot);
-    next();
-  } catch (err) {
-    next(err);
-  }
+  validateAndTraceTree(this.astRoot);
 });
+
 
 module.exports = mongoose.model('Document', DocumentSchema);

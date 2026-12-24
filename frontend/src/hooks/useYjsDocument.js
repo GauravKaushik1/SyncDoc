@@ -4,25 +4,24 @@ import { io } from 'socket.io-client';
 
 const SOCKET_URL = 'http://localhost:5000';
 
-// Convert Y.Array CRDT into React-friendly JSON tree
-function yArrayToJson(yArray) {
+function yArrayToJson(yArray, yTextsMap) {
   return yArray.toArray().map((yNode) => {
-    const yText = yNode.get('content');
+    const nodeId = yNode.get('nodeId');
+    const yText = yTextsMap.get(nodeId);
     const yChildren = yNode.get('children');
     return {
-      nodeId: yNode.get('nodeId'),
+      nodeId,
       type: yNode.get('type'),
       content: yText ? yText.toString() : '',
       attributes: yNode.get('attributes') || {},
       parentId: yNode.get('parentId') || null,
       depth: yNode.get('depth') || 0,
       path: yNode.get('path') || '',
-      children: yChildren ? yArrayToJson(yChildren) : [],
+      children: yChildren ? yArrayToJson(yChildren, yTextsMap) : [],
     };
   });
 }
 
-// Recursive finder for a Y.Map node inside Y.Array
 function findYNodeById(yArray, targetId) {
   for (let i = 0; i < yArray.length; i++) {
     const yNode = yArray.get(i);
@@ -42,27 +41,33 @@ export function useYjsDocument(docId, currentUser) {
   const [astNodes, setAstNodes] = useState([]);
   const [collaborators, setCollaborators] = useState([]);
   const [isSynced, setIsSynced] = useState(false);
+  const [syncError, setSyncError] = useState(null);
 
   const ydocRef = useRef(null);
   const socketRef = useRef(null);
 
   useEffect(() => {
     if (!docId) return;
+    setIsSynced(false);
+    setSyncError(null);
 
     const ydoc = new Y.Doc();
     ydocRef.current = ydoc;
     const yAstRoot = ydoc.getArray('astRoot');
+    const yTextsMap = ydoc.getMap('blockTexts');
 
-    const socket = io(SOCKET_URL);
+    const socket = io(SOCKET_URL, {
+      transports: ['websocket', 'polling'],
+    });
     socketRef.current = socket;
 
-    // Re-render React tree whenever any deep Yjs node/text changes
     const syncReactState = () => {
-      setAstNodes(yArrayToJson(yAstRoot));
+      setAstNodes(yArrayToJson(yAstRoot, yTextsMap));
     };
-    yAstRoot.observeDeep(syncReactState);
 
-    // Emit local Yjs changes to Socket.io room
+    yAstRoot.observeDeep(syncReactState);
+    yTextsMap.observeDeep(syncReactState);
+
     ydoc.on('update', (update, origin) => {
       if (origin !== 'remote') {
         socket.emit('yjs-update', {
@@ -76,10 +81,22 @@ export function useYjsDocument(docId, currentUser) {
       socket.emit('join-document', { docId, user: currentUser });
     });
 
+    socket.on('connect_error', (err) => {
+      setSyncError(`Socket connection failed: ${err.message}`);
+    });
+
+    socket.on('sync-error', (msg) => {
+      setSyncError(`Room sync error: ${msg}`);
+    });
+
     socket.on('sync-initial-state', (stateArray) => {
-      Y.applyUpdate(ydoc, new Uint8Array(stateArray), 'remote');
-      syncReactState();
-      setIsSynced(true);
+      try {
+        Y.applyUpdate(ydoc, new Uint8Array(stateArray), 'remote');
+        syncReactState();
+        setIsSynced(true);
+      } catch (err) {
+        setSyncError(`Yjs applyUpdate failed: ${err.message}`);
+      }
     });
 
     socket.on('yjs-update', (updateArray) => {
@@ -92,25 +109,23 @@ export function useYjsDocument(docId, currentUser) {
 
     return () => {
       yAstRoot.unobserveDeep(syncReactState);
+      yTextsMap.unobserveDeep(syncReactState);
       socket.disconnect();
       ydoc.destroy();
     };
   }, [docId, currentUser]);
 
-  // CRDT Character-level text replacement (diffing minimal delta)
   const updateBlockContent = useCallback((nodeId, newText) => {
     const ydoc = ydocRef.current;
     if (!ydoc) return;
-    const yAstRoot = ydoc.getArray('astRoot');
-    const found = findYNodeById(yAstRoot, nodeId);
-    if (!found) return;
+    const yTextsMap = ydoc.getMap('blockTexts');
+    const yText = yTextsMap.get(nodeId);
+    if (!yText) return;
 
-    const yText = found.yNode.get('content');
     const oldText = yText.toString();
     if (oldText === newText) return;
 
     ydoc.transact(() => {
-      // Compute minimal prefix/suffix diff so concurrent typing in the same block merges cleanly
       let start = 0;
       while (start < oldText.length && start < newText.length && oldText[start] === newText[start]) {
         start++;
@@ -134,7 +149,6 @@ export function useYjsDocument(docId, currentUser) {
     if (!ydoc) return;
     const found = findYNodeById(ydoc.getArray('astRoot'), nodeId);
     if (!found) return;
-
     ydoc.transact(() => {
       found.yNode.set('attributes', newAttrs);
     });
@@ -144,29 +158,30 @@ export function useYjsDocument(docId, currentUser) {
     const ydoc = ydocRef.current;
     if (!ydoc) return;
     const yAstRoot = ydoc.getArray('astRoot');
+    const yTextsMap = ydoc.getMap('blockTexts');
 
     ydoc.transact(() => {
+      const nodeId = `node-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
       const yNode = new Y.Map();
-      yNode.set('nodeId', `node-${Date.now()}-${Math.floor(Math.random() * 1000)}`);
-      yNode.set('type', type);
-      yNode.set('attributes', type === 'code' ? { language: 'javascript' } : { level: 2 });
-      yNode.set('parentId', parentId);
-      yNode.set('depth', parentId ? 1 : 0);
-      yNode.set('path', '');
-
-      const yText = new Y.Text();
-      yNode.set('content', yText);
-      yNode.set('children', new Y.Array());
 
       if (parentId) {
         const parentFound = findYNodeById(yAstRoot, parentId);
-        if (parentFound) {
-          yNode.set('depth', (parentFound.yNode.get('depth') || 0) + 1);
-          parentFound.yNode.get('children').push([yNode]);
-        }
+        if (!parentFound) return;
+        parentFound.yNode.get('children').push([yNode]);
+        yNode.set('depth', (parentFound.yNode.get('depth') || 0) + 1);
       } else {
         yAstRoot.push([yNode]);
+        yNode.set('depth', 0);
       }
+
+      yNode.set('nodeId', nodeId);
+      yNode.set('type', type);
+      yNode.set('attributes', type === 'code' ? { language: 'javascript' } : { level: 2 });
+      yNode.set('parentId', parentId);
+      yNode.set('path', '');
+      yNode.set('children', new Y.Array());
+
+      yTextsMap.set(nodeId, new Y.Text());
     });
   }, []);
 
@@ -175,9 +190,9 @@ export function useYjsDocument(docId, currentUser) {
     if (!ydoc) return;
     const found = findYNodeById(ydoc.getArray('astRoot'), nodeId);
     if (!found) return;
-
     ydoc.transact(() => {
       found.parentArray.delete(found.index, 1);
+      ydoc.getMap('blockTexts').delete(nodeId);
     });
   }, []);
 
@@ -194,6 +209,7 @@ export function useYjsDocument(docId, currentUser) {
     astNodes,
     collaborators,
     isSynced,
+    syncError,
     updateBlockContent,
     updateBlockAttributes,
     addBlock,

@@ -17,10 +17,11 @@ const BlockEditor = ({ documentId, onBack }) => {
     []
   );
 
-  const {
+ const {
     astNodes,
     collaborators,
     isSynced,
+    syncError,
     updateBlockContent,
     updateBlockAttributes,
     addBlock,
@@ -41,8 +42,18 @@ const BlockEditor = ({ documentId, onBack }) => {
   // Identify current user's socketId from presence list
   const myPresence = collaborators.find((u) => u.name === currentUser.name);
 
-  if (!isSynced) return <p style={{ padding: '20px' }}>Connecting to Yjs CRDT room...</p>;
+ if (syncError) {
+    return (
+      <div style={{ padding: '20px', maxWidth: '650px', margin: '0 auto' }}>
+        <button onClick={onBack}>← Back to Documents</button>
+        <div style={{ marginTop: '12px', padding: '12px', backgroundColor: '#fee2e2', color: '#b91c1c', borderRadius: '6px' }}>
+          <strong>Sync Error:</strong> {syncError}
+        </div>
+      </div>
+    );
+  }
 
+  if (!isSynced) return <p style={{ padding: '20px' }}>Connecting to Yjs CRDT room...</p>;
   return (
     <div style={{ maxWidth: '850px', margin: '0 auto', padding: '20px' }}>
       {/* Top Navigation & Live Collaborator Presence Bar */}
